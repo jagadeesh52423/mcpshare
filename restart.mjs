@@ -6,7 +6,7 @@ fs.writeFileSync("restart-fake.mjs", fs.readFileSync("fake.mjs", "utf8").replace
 fs.writeFileSync(C, JSON.stringify({ port: P, tokenFile: "restart.token", servers: { fake: { command: "node", args: ["restart-fake.mjs"], shared: true, switchTool: "use_connection" } } }), { mode: 0o600 });
 fs.writeFileSync("restart.token", T, { mode: 0o600 });
 for (const f of [F, C + ".state"]) fs.rmSync(f, { force: true });
-const start = async () => { const a = spawn("node", ["adapter.mjs", C], { stdio: ["ignore", "pipe", "inherit"] }); await new Promise(r => a.stdout.once("data", r)); return a; };
+const start = async () => { const a = spawn("node", ["adapter.mjs", C], { stdio: ["ignore", "pipe", "inherit"] }); process.on("exit", () => a.kill()); await new Promise(r => a.stdout.once("data", r)); return a; };
 const stop = a => new Promise(r => { a.on("exit", r); a.kill(); });
 const post = async (sid, m, method = "POST") => { const r = await fetch(`http://127.0.0.1:${P}/fake`, { method, headers: { authorization: "Bearer " + T, ...(sid ? { "mcp-session-id": sid } : {}) }, ...(m ? { body: JSON.stringify({ jsonrpc: "2.0", ...m }) } : {}) }); const t = await r.text(); return { s: r.status, sid: r.headers.get("mcp-session-id"), b: t ? JSON.parse(t) : null }; };
 const call = (sid, name, args) => post(sid, { id: 7, method: "tools/call", params: { name, arguments: args } });
@@ -17,7 +17,7 @@ const round = () => Promise.all(S.flatMap(s => [0, 1, 2, 3].map(async () => { co
 const flaky = await init(); await call(flaky, "use_connection", { name: "flaky" }); assert.equal((await call(flaky, "q", {})).b.result.env, "flaky");
 const gone = await init(); await post(gone, null, "DELETE");
 await round(); await stop(a);
-const st = JSON.parse(fs.readFileSync(C + ".state")); st.push(["old", { name: "fake", key: "", used: Date.now() - 2 * 864e5 }]); fs.writeFileSync(C + ".state", JSON.stringify(st));
+const st = JSON.parse(fs.readFileSync(C + ".state")); for (const [id, key] of [["old", ""], ["idle", '{"name":"env2"}']]) st.push([id, { name: "fake", key, used: Date.now() - 2 * 864e5 }]); fs.writeFileSync(C + ".state", JSON.stringify(st));
 fs.writeFileSync(F, ""); a = await start(); await round(); await round();
 console.log({ sessions: S.length, calls, wrongEnv: wrong });
 const errs = [await call(flaky, "q", {}), await call(flaky, "q", {})].map(r => r.b);
@@ -25,7 +25,7 @@ assert(errs.every(b => !b.result && /could not restore environment .*flaky/.test
 assert((await post(flaky, { id: 2, method: "tools/list" })).b.result, "tools/list");
 await call(flaky, "use_connection", { name: "env1" }); assert.equal((await call(flaky, "q", {})).b.result.env, "env1");
 const kept = JSON.parse(fs.readFileSync(C + ".state")).map(e => e[0]);
-assert.equal((await call(gone, "q", {})).s, 404); assert.equal((await call("old", "q", {})).s, 404); assert(!kept.includes("old") && !kept.includes(gone));
+assert.equal((await call(gone, "q", {})).s, 404); assert.equal((await call("old", "q", {})).s, 404); assert.equal((await call("idle", "q", {})).b.result.env, "env2"); assert(!kept.includes("old") && !kept.includes(gone));
 assert.equal(fs.statSync(C + ".state").mode & 0o777, 0o600); assert.equal(wrong, 0);
-console.log("failed switch:", errs[0].error.message, "| then recovers; DELETE and day-old entries dropped; state 0600: OK");
+console.log("failed switch:", errs[0].error.message, "| then recovers; DELETE and day-old entries dropped, a chosen environment kept; state 0600: OK");
 await stop(a); for (const f of [F, C, C + ".state", "restart-fake.mjs", "restart.token"]) fs.rmSync(f);

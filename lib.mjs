@@ -1,15 +1,30 @@
 // Shared by install.mjs, uninstall.mjs and ctl.mjs.
 import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import { execFileSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 export const HOME = os.homedir(), DIR = path.join(HOME, ".mcp-share"), MCP = path.join(HOME, ".mcp.json"), LABEL = "local.mcp-share";
 export const CONFIG = path.join(DIR, "config.json"), TOKEN = path.join(DIR, "token"), INSTALLED = path.join(DIR, "installed.json");
 export const PLIST = path.join(HOME, "Library/LaunchAgents", LABEL + ".plist");
-export const domain = `gui/${process.getuid()}`; const service = `${domain}/${LABEL}`;
+export const domain = `gui/${process.getuid()}`, service = `${domain}/${LABEL}`;
 export const launchctl = (...args) => execFileSync(process.env.MCP_SHARE_LAUNCHCTL || "/bin/launchctl", args, { stdio: "ignore" }); // the variable is for tests
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export function parse(file, text = fs.readFileSync(file, "utf8")) { // JSON.parse quotes the text in its errors, and the text holds secrets
   try { return JSON.parse(text); } catch { throw new Error(`${file} is not valid JSON`); } }
 export function write(file, text) { const tmp = file + ".mcp-share-tmp"; fs.rmSync(tmp, { force: true });
   try { fs.writeFileSync(tmp, text, { mode: 0o600, flag: "wx", flush: true }); fs.renameSync(tmp, file); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; } }
+// One add, remove, install or uninstall at a time. The kernel drops the lock when the process ends, however it ends.
+// ponytail: O_EXLOCK is macOS only (not in fs.constants), as is the rest of this tool.
+export function lock() {
+  fs.mkdirSync(DIR, { recursive: true }); fs.chmodSync(DIR, 0o700);
+  try { fs.openSync(path.join(DIR, "lock"), fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NONBLOCK | 0x20, 0o600); }
+  catch (e) { throw e.code === "EAGAIN" ? new Error("another add, remove, install or uninstall is running: try again when it is done") : e; } }
+// The text of ~/.mcp.json with the named shared entries put back, with any later change to their stdio part in config.json.
+export function restore(file, text, entries, servers, names) {
+  const now = parse(file, text).mcpServers;
+  for (const name of names) { const { url, before } = entries[name];
+    if (now?.[name]?.url !== url) { console.log(`left alone: ${name} was changed or removed after it was shared; the old entry is in ${DIR}/mcp.json.bak-*`); continue; }
+    const stdio = servers[name]?.stdio, same = !stdio || isDeepStrictEqual(stdio, JSON.parse(before));
+    text = splice(text, name, same ? before : format(text, name, stdio)); console.log("restored:", name); }
+  return text; }
 export async function removeService() {
   const loaded = () => { try { launchctl("print", service); return true; } catch { return false; } };
   try { launchctl("bootout", service); } catch {} // not loaded, or still answering its last calls: the loop waits for that

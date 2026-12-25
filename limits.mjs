@@ -4,7 +4,7 @@ const P = 38953, T = "t" + Math.random(), C = "limits.json", LOG = "limits.log";
 const put = (f, text) => fs.writeFileSync(f, text, { mode: 0o600 }); put("limits.token", T);
 const s = { shared: true, command: "node", args: ["fake.mjs"], env: { LOG } }, sh = { ...s, shared: true, switchTool: "use_connection" };
 put(C, JSON.stringify({ port: P, tokenFile: "limits.token", drainMs: 800, servers: {
-  lim: { ...sh, timeoutMs: 600, slowMs: 150, pingMs: 250, graceMs: 300, maxCalls: 4, queueMs: 400, tools: { write_long: { timeoutMs: 1500 }, wait_for_build: { timeoutArg: "timeout_s" } } },
+  lim: { ...sh, timeoutMs: 600, slowMs: 150, pingMs: 250, graceMs: 300, maxCalls: 4, queueMs: 400, tools: { write_long: { timeoutMs: 1500 }, wait_for_build: { timeoutArg: "timeout_s" }, wait_capped: { timeoutArg: "timeout_s", timeoutMs: 400 } } },
   bulk: { ...sh, maxCalls: 3 }, bulk2: { ...sh, env: { LOG, VERSION: "a\u2028b" } }, other: { ...s, shared: true } } }));
 for (const f of [LOG, C + ".state"]) fs.rmSync(f, { force: true }); fs.writeFileSync(LOG, "");
 const a = spawn("node", ["adapter.mjs", C], { stdio: ["ignore", "pipe", "inherit"] }); let logged = ""; a.stdout.on("data", d => logged += d); await new Promise(r => a.stdout.once("data", r)); process.on("exit", () => a.kill());
@@ -55,6 +55,9 @@ const l = await open("lim"), m = await open("lim"), p0 = await pid(l);
   assert(long.result && b.result && /no answer in 600 ms/.test(msg(bt)), msg(bt)); assert.equal(count("C t1") + count("C t3"), 2); assert.equal(count("W t1"), 1);
   assert.equal(await pid(l), p0); ok("limits: read 'timed out', write 'result unknown', per-tool and timeout_s+grace honoured, server cancelled, healthy copy kept"); }
 
+{ const [within, past] = await Promise.all([l.call("wait_capped", { timeout_s: 0.4, ms: 600 }), l.call("wait_capped", { timeout_s: 60, ms: 1500 })]);
+  assert(within.result && /no answer in 700 ms/.test(msg(past)), msg(past)); ok("a waiting tool cannot wait past the longest wait set for it"); }
+
 { const x = l.call("write", { ms: 400, id: "cx" }, 77), y = m.call("write", { ms: 400, id: "cy" }, 77); await sleep(100);
   await req("lim", l.sid, { method: "notifications/cancelled", params: { requestId: 77 } }); const [rx, ry] = await Promise.all([x, y]);
   assert(/cancelled by caller/.test(msg(rx)) && ry.result); assert.equal(count("C cx"), 1); assert.equal(count("C cy"), 0); ok("cancel: same request id in two sessions, only the sender's call is cancelled"); }
@@ -87,7 +90,7 @@ const mixed = async (tag, ms) => { const ss = [];
 
 { const { ss, run } = await mixed("s", i => i % 3 ? 100 + i * 5 : 3000), z = await open("lim"), grandchild = (await ss[0].x.call("child")).result.child, pids = await Promise.all(ss.map(v => pid(v.x))), all = run();
   const st = z.call("stuck", { id: "stuckstop" }); await sleep(200); const t0 = Date.now(), exit = new Promise(r => a.on("exit", r)); a.kill("SIGTERM"); await sleep(100);
-  const late = await ss[0].x.call("write", { id: "late" }); const res = await Promise.all(all), k = await st; const code = await exit, took = Date.now() - t0;
+  const late = await ss[0].x.call("write", { id: "late" }); assert.equal((await req("_reload/other", null, {})).s, 503); const res = await Promise.all(all), k = await st; const code = await exit, took = Date.now() - t0;
   assert(/not sent: adapter is stopping/.test(msg(late)) && count("W late") === 0); assert.equal(res.filter(v => v.lost).length, 0, JSON.stringify(res.filter(v => v.lost).slice(0, 3))); assert(msg(k));
   const tally = { ok: 0, unknownOrTimedOut: 0, notSent: 0 };
   for (const v of res) { const n = count("W " + v.id); assert(n <= 1);

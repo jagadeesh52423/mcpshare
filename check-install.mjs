@@ -1,7 +1,7 @@
-// Install, status, reload and uninstall in temporary HOME folders, with fake servers and a stub for launchctl.
+// Install, add, remove, status, reload and uninstall in temporary HOME folders, with fake servers and a stub for launchctl.
 import { spawn, spawnSync } from "node:child_process"; import fs from "node:fs"; import os from "node:os"; import path from "node:path"; import assert from "node:assert";
 const HERE = import.meta.dirname, PORT = 38954, TMP = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-share-"));
-const ok = t => console.log("ok", t), mode = f => fs.statSync(f).mode & 0o777, read = f => fs.readFileSync(f, "utf8");
+const ok = t => console.log("ok", t), mode = f => fs.statSync(f).mode & 0o777, read = f => fs.readFileSync(f, "utf8"), json = f => JSON.parse(read(f));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // stub: bootstrap starts the plist's program with only the plist's environment, as launchd would
@@ -19,94 +19,185 @@ else if (!alive()) process.exit(3);
 else if (cmd === "bootout") { process.kill(Number(fs.readFileSync(pidFile)), "SIGTERM"); if (process.env.STUB_FAIL === "late") process.exit(36); }
 `, { mode: 0o755 });
 
-const SECRET = "s3cr3t-do-not-print", FAKE = path.join(HERE, "fake.mjs");
+const SECRET = "s3cr3t-do-not-print", FAKE = path.join(HERE, "fake.mjs"), CMD = "${cmd:print-the-password}";
 const entry = (extra = {}) => ({ command: "node", args: [FAKE], env: { PASSWORD: SECRET }, ...extra });
+const mongo = (...flags) => entry({ args: [FAKE, "mongodb-mcp-server", ...flags], env: { PASSWORD: SECRET, VERSION: CMD } });
 // deliberately uneven formatting around the shared entries
-const original = (eventengine = entry()) => `{
+const original = (eventengine = entry(), more = {}) => `{
   "other": {"keep":   [1, "a}b", {"c": "\\"{"}]},
   "mcpServers": {
     "untouched": { "command": "x", "env": {"K": "${SECRET}"} },
     "mongodb": ${JSON.stringify(entry(), null, 2).replaceAll("\n", "\n    ")},
     "graylog":   ${JSON.stringify(entry())},
-    "eventengine": ${JSON.stringify(eventengine)}
+    "eventengine": ${JSON.stringify(eventengine)}${Object.entries(more).map(([n, e]) => `,\n    "${n}": ${JSON.stringify(e)}`).join("")}
   }
 }
 `;
+const SWITCH = ["--switch-tool", "use_connection", "--check-tool", "list_connections"];
 function home(name, text = original()) {
   const HOME = path.join(TMP, name), mcp = path.join(HOME, ".mcp.json"), dir = path.join(HOME, ".mcp-share");
   fs.mkdirSync(HOME); fs.writeFileSync(mcp, text); fs.chmodSync(mcp, 0o644);
-  const run = (script, args = [], env = {}) => { const r = spawnSync("node", [path.join(HERE, script), ...args], { encoding: "utf8", env: { ...process.env, HOME, CODEX_HOME: "", MCP_SHARE_LAUNCHCTL: STUB, ...env } });
-    const out = r.stdout + r.stderr; assert(!out.includes(SECRET), "secret printed by " + script); return { code: r.status, out }; };
-  return { HOME, mcp, dir, plist: path.join(HOME, "Library/LaunchAgents/local.mcp-share.plist"), run,
-    install: (args = [], env) => run("install.mjs", ["--port", String(PORT), "--allow-lost-confirmation=mongodb", "mongodb", "graylog", "eventengine", ...args], env) };
+  const start = (script, args = [], env = {}) => { const p = spawn("node", [path.join(HERE, script), ...args], { env: { ...process.env, HOME, CODEX_HOME: "", MCP_SHARE_LAUNCHCTL: STUB, ...env } });
+    let out = ""; for (const s of [p.stdout, p.stderr]) s.setEncoding("utf8").on("data", d => out += d);
+    return { p, done: new Promise(r => p.on("close", code => { assert(!out.includes(SECRET), "secret printed by " + script); r({ code, out }); })) }; };
+  const run = (...a) => start(...a).done;
+  const h = { HOME, mcp, dir, start, run, plist: path.join(HOME, "Library/LaunchAgents/local.mcp-share.plist"),
+    config: () => json(path.join(dir, "config.json")), token: () => read(path.join(dir, "token")),
+    install: env => run("install.mjs", ["--apply", "--port", String(PORT)], env),
+    add: (server, args = [], env) => run("ctl.mjs", ["add", server, "--checked", ...args], env),
+    remove: server => run("ctl.mjs", ["remove", server]) };
+  return h;
 }
 const down = () => fetch(`http://127.0.0.1:${PORT}/`).then(() => false, () => true);
 const gone = async () => { for (let i = 0; i < 100 && !await down(); i++) await sleep(50); return down(); };
 const leftovers = h => ["config.json", "token", "installed.json"].filter(f => fs.existsSync(path.join(h.dir, f)));
+const good = async p => { const r = await p; assert.equal(r.code, 0, r.out); return r.out; };
+const bad = async (p, want) => { const r = await p; assert(r.code === 1 && want.test(r.out), want + ": " + r.out); return r.out; };
+// a client session on one shared server
+async function session(h, name) {
+  let id = 0, sid;
+  const post = async (method, params) => { const r = await fetch(`http://127.0.0.1:${PORT}/${name}`, { method: "POST", headers: { authorization: "Bearer " + h.token(), ...(sid ? { "mcp-session-id": sid } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) });
+    sid ??= r.headers.get("mcp-session-id"); return { status: r.status, ...(r.status === 200 ? await r.json() : {}) }; };
+  await post("initialize", {});
+  return { post, call: (tool, args = {}) => post("tools/call", { name: tool, arguments: args }) };
+}
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 try {
-  { const h = home("dry"), r = h.install(); assert.equal(r.code, 0, r.out); assert(/would share: mongodb.*long reads 900 s/.test(r.out) && /dry run/.test(r.out), r.out);
-    assert.equal(read(h.mcp), original()); assert.equal(mode(h.mcp), 0o644); assert(!fs.existsSync(h.dir) && !fs.existsSync(h.plist)); ok("dry run is the default and writes nothing"); }
+  { const h = home("dry"); let r = await good(h.run("install.mjs", ["--port", String(PORT)])); assert(/would install.*\n.*dry run/.test(r), r); assert(!fs.existsSync(h.dir) && !fs.existsSync(h.plist));
+    await bad(h.add("graylog"), /not installed/);
+    await good(h.install()); const files = () => [read(h.mcp), ...["config.json", "installed.json"].map(f => read(path.join(h.dir, f))), fs.readdirSync(h.dir).join()], before = files();
+    r = await good(h.run("ctl.mjs", ["add", "mongodb", "--tool-timeout", "read=900", "--wait-tool", "write=timeout_s:3600"]));
+    assert(/would share: mongodb.*limit 300 s, read 900 s, write waits up to 3600 s/.test(r) && /dry run: nothing was written/.test(r) && /remember/.test(r) && /confirm/.test(r) && /production/.test(r) && /folder or shell environment/.test(r), r);
+    assert.deepEqual(files(), before); assert.equal(read(h.mcp), original()); assert.equal(mode(h.mcp), 0o644);
+    await bad(h.install(), /already installed/); await good(h.run("uninstall.mjs")); assert(await gone()); assert.equal(read(h.mcp), original());
+    ok("without --apply or --checked nothing is written; add prints the questions"); }
 
-  { for (const [what, text, args, want] of [["unknown server", original(), ["untouched"], /not checked as safe/], ["extra field", original(entry({ cwd: "/x" })), [], /has cwd/],
-      ["interpolation", original(entry({ env: { A: "${HOME}" } })), [], /would not expand/], ["broken file", `{"mcpServers": {"mongodb": {"env": ${SECRET}`, [], /not valid JSON/]]) {
-      const h = home(what.replace(" ", "-"), text), r = h.install(["--apply", ...args]); assert(r.code === 1 && want.test(r.out), what + ": " + r.out); assert(read(h.mcp) === text && !fs.existsSync(h.dir), what); }
-    const h = home("confirms"); for (const [args, want] of [[["mongodb"], /mongodb: asks the user to confirm.*--allow-lost-confirmation=mongodb$/m], [["graylog", "mongodb"], /mongodb: asks/], [["mongodb-prod"], /mongodb-prod: asks.*\(a later step\)$/m], [["--allow-lost-confirmation=mongodb-prod", "mongodb-prod"], /not checked as safe/]]) {
-      const r = h.run("install.mjs", ["--apply", ...args]); assert(r.code === 1 && want.test(r.out), r.out); assert(read(h.mcp) === original() && !fs.existsSync(h.dir)); }
-    ok("refused before anything is written: a server that asks for confirmation, unknown server, extra field, ${...}, broken JSON (not quoted)"); }
-
-  { for (const [what, text, env] of [["server-exits", original(entry({ args: ["-e", "process.exit(3)"] })), {}], ["no-config", original(entry({ env: { NO_CONFIG: "1" } })), {}], ["bootstrap-fails", original(), { STUB_FAIL: "bootstrap" }]]) {
-      const h = home(what, text), r = h.install(["--apply"], env); assert(r.code === 1 && /undone/.test(r.out), r.out); if (what === "server-exits") assert(/eventengine: initialize failed/.test(r.out), r.out); if (what === "no-config") assert(/eventengine: finding a connection in its own config file failed/.test(r.out), r.out);
-      assert.equal(read(h.mcp), text); assert(!fs.existsSync(h.plist)); assert.deepEqual(leftovers(h), []); assert(await gone(), "service left running"); }
-    ok("a server that does not start or finds no config file, or a failed load, undoes everything by itself"); }
+  { const more = { extra: entry({ timeoutMs: 1 }), http: { type: "http", url: "http://example.invalid/" }, dollar: entry({ env: { A: "${HOME}" } }), rel: entry({ cwd: "x" }), inside: entry({ env: { A: "${cmd:echo ${HOME}}" } }),
+      "mongo-rw": mongo(), "mongo-off": mongo("--readOnly", "false"), "mongo-eq": mongo("--readOnly=false"), "mongo-no": mongo("--readOnly", "--no-readOnly"), "a b": entry(), _status: entry() };
+    const h = home("refused", original(entry(), more)); await good(h.install()); const config = read(path.join(h.dir, "config.json"));
+    for (const [name, want] of [["nope", /not in/], ["extra", /has timeoutMs/], ["http", /not a plain stdio/], ["dollar", /would not expand/], ["rel", /cwd is relative/], ["inside", /would not expand/],
+      ["mongo-rw", /can write.*confirm drops/], ["mongo-off", /can write/], ["mongo-eq", /can write/], ["mongo-no", /can write/], ["a b", /only letters/], ["_status", /only letters/]])
+      for (const args of [[], ["--checked"]]) await bad(h.run("ctl.mjs", ["add", name, ...args]), want);
+    for (const args of [["graylog", "--timeout", "x"], ["graylog", "--timeout", "Infinity"], ["graylog", "--tool-timeout", "read"], ["graylog", "--wait-tool", "read=5"], ["graylog", "--allow-lost-confirmation"], ["graylog", "eventengine"]]) await bad(h.run("ctl.mjs", ["add", ...args, "--checked"]), /usage/);
+    assert.equal(read(h.mcp), original(entry(), more)); assert.equal(read(path.join(h.dir, "config.json")), config);
+    await good(h.add("graylog")); await bad(h.add("graylog"), /already shared/); await good(h.run("uninstall.mjs")); assert(await gone());
+    ok("refused with the reason: not plain stdio, ${...}, relative cwd, a MongoDB server that can write, already shared, bad options"); }
 
   { const h = home("codex"), script = path.join(h.HOME, "import-codex-mcp.py"), toml = path.join(h.HOME, ".codex/config.toml");
     fs.mkdirSync(path.dirname(toml)); fs.writeFileSync(script, "reads .mcp.json only");
     fs.writeFileSync(toml, `[mcp_servers.node_repl]\ncommand = "x"\n\n[mcp_servers.graylog]\ncommand = "python3"\nargs = ["${script}", "--run", "graylog"]\n[mcp_servers.graylog.tools.q]\nx = 1\n\n[mcp_servers."mongodb"]\ncommand = "own"\n`);
-    assert(/would lose graylog:/.test(h.install().out));
-    const r = h.install(["--apply"]); assert(r.code === 1 && /--allow-codex-break/.test(r.out), r.out); assert(read(h.mcp) === original() && !fs.existsSync(h.dir));
-    assert.equal(h.install(["--apply", "--allow-codex-break"]).code, 0); assert.equal(h.run("uninstall.mjs").code, 0); assert(await gone());
-    fs.writeFileSync(script, 'SHARE = HOME / ".mcp-share/config.json"'); const fixed = h.install(["--apply"]); assert(fixed.code === 0 && !/would lose/.test(fixed.out), fixed.out);
-    assert.equal(h.run("uninstall.mjs").code, 0); assert(await gone());
-    ok("codex: --apply refused while a synced entry would break, unless allowed or the script reads ~/.mcp-share"); }
+    await good(h.install());
+    assert(/would lose graylog:/.test(await good(h.run("ctl.mjs", ["add", "graylog"])))); await bad(h.add("graylog"), /--allow-codex-break/); assert.equal(read(h.mcp), original());
+    assert(!/would lose/.test(await good(h.add("mongodb")))); await good(h.add("graylog", ["--allow-codex-break"])); await good(h.remove("graylog"));
+    fs.writeFileSync(script, 'SHARE = HOME / ".mcp-share/config.json"'); assert(!/would lose/.test(await good(h.add("graylog"))));
+    await good(h.run("uninstall.mjs")); assert(await gone()); assert.equal(read(h.mcp), original());
+    ok("codex: add refused while a synced entry would break, unless allowed or the script reads ~/.mcp-share"); }
 
-  { const h = home("good"), r = h.install(["--apply"]); assert.equal(r.code, 0, r.out);
-    const after = read(h.mcp), c = JSON.parse(after).mcpServers, token = read(path.join(h.dir, "token"));
-    assert.equal(mode(h.mcp), 0o600); assert.equal(mode(h.dir), 0o700);
-    for (const f of fs.readdirSync(h.dir).filter(f => f !== "adapter.log")) assert.equal(mode(path.join(h.dir, f)), 0o600, f);
-    const bak = fs.readdirSync(h.dir).find(f => f.startsWith("mcp.json.bak-")); assert.equal(read(path.join(h.dir, bak)), original());
-    for (const n of ["mongodb", "graylog", "eventengine"]) assert.deepEqual(c[n], { type: "http", url: `http://127.0.0.1:${PORT}/${n}`, headers: { Authorization: "Bearer " + token }, timeout: n === "mongodb" ? 960000 : 360000 });
-    const head = original().slice(0, original().indexOf('"mongodb"')); assert(after.startsWith(head)); assert(after.includes('"mongodb": {\n      "type": "http",'), after);
-    const cfg = JSON.parse(read(path.join(h.dir, "config.json"))); assert.equal(cfg.servers.graylog.switchTool, "use_connection"); assert.equal(cfg.servers.mongodb.switchTool, undefined);
-    for (const n of ["mongodb", "graylog", "eventengine"]) assert.deepEqual(cfg.servers[n].stdio, entry(), n);
-    assert(cfg.servers.mongodb.shared && cfg.servers.mongodb.tools.find.timeoutMs === 9e5 && cfg.servers.mongodb.timeoutMs === 3e5);
+  { const h = home("bootstrap-fails"); await bad(h.install({ STUB_FAIL: "bootstrap" }), /undone/); assert(!fs.existsSync(h.plist)); assert.deepEqual(leftovers(h), []); assert(await gone()); ok("a failed load undoes the install"); }
+
+  { const work = path.join(TMP, "work"); fs.mkdirSync(work); fs.copyFileSync(FAKE, path.join(work, "only-here.mjs")); // found only from its cwd
+    const cwd = { command: "node", args: ["only-here.mjs", "mongodb-mcp-server", "--readOnly"], cwd: work, env: { PASSWORD: SECRET, VERSION: CMD } };
+    const exits = entry({ args: ["-e", "process.exit(3)"] }), noConfig = entry({ env: { NO_CONFIG: "1" } });
+    const edits = entry({ args: ["-e", `const f = process.env.HOME + "/.mcp.json", fs = require("fs"); fs.appendFileSync(f, "\\n"); import(${JSON.stringify(FAKE)})`] });
+    const wrapped = mongo("--readOnly", "--readOnly", "false"); wrapped.env.CAN_DROP = "1"; // the last flag wins; a wrapper script shows even less
+    const late = entry({ args: ["-e", `setTimeout(() => import(${JSON.stringify(FAKE)}), 1500)`] });
+    const text = original(entry(), { "mongo-ro": cwd, exits, noconfig: noConfig, edits, wrapped, late }), h = home("good", text);
+    await good(h.install());
+    let r = await good(h.add("graylog", SWITCH)); assert(/healthy: graylog \(4 tools\)/.test(r), r);
+    const c = json(h.mcp).mcpServers, token = h.token();
+    assert.deepEqual(c.graylog, { type: "http", url: `http://127.0.0.1:${PORT}/graylog`, headers: { Authorization: "Bearer " + token }, timeout: 360000 });
+    assert.equal(mode(h.mcp), 0o600); assert.equal(mode(h.dir), 0o700); for (const f of fs.readdirSync(h.dir).filter(f => f !== "adapter.log")) assert.equal(mode(path.join(h.dir, f)), 0o600, f);
+    const bak = fs.readdirSync(h.dir).find(f => f.startsWith("mcp.json.bak-")); assert.equal(read(path.join(h.dir, bak)), text);
     const p = read(h.plist); assert(p.includes(process.execPath) && /RunAtLoad<\/key><true/.test(p) && /KeepAlive<\/key><true/.test(p) && /ExitTimeOut<\/key><integer>45/.test(p)); assert(!p.includes(token) && !p.includes(SECRET));
     if (process.platform === "darwin") assert.equal(spawnSync("plutil", ["-lint", h.plist]).status, 0);
-    ok("install: entries replaced, rest byte for byte, 0600 everywhere, backup, limits, plist without secrets, healthy");
+    ok("install then add: one entry replaced, 0600 everywhere, backup, plist without secrets, healthy");
 
-    const s = h.run("ctl.mjs", ["status"]); assert(s.code === 0 && /mongodb: 1 running copies, 0 calls in flight/.test(s.out), s.out);
-    const slow = fetch(`http://127.0.0.1:${PORT}/mongodb`, { method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) });
-    const sid = (await slow).headers.get("mcp-session-id"), call = fetch(`http://127.0.0.1:${PORT}/mongodb`, { method: "POST", headers: { authorization: "Bearer " + token, "mcp-session-id": sid }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "read", arguments: { ms: 1500, x: SECRET } } }) });
-    await sleep(200); assert(/mongodb: 1 running copies, 1 calls in flight/.test(h.run("ctl.mjs", ["status"]).out)); await (await call).text();
-    assert.equal(h.run("ctl.mjs", ["reload", "mongodb"]).code, 0); assert.equal(h.run("ctl.mjs", ["reload", "nope"]).code, 1);
-    fs.writeFileSync(path.join(h.dir, "config.json"), `{"x": ${SECRET}`); const bad = h.run("ctl.mjs", ["reload", "mongodb"]); assert(bad.code === 1 && /not valid JSON/.test(bad.out), bad.out);
-    fs.writeFileSync(path.join(h.dir, "config.json"), JSON.stringify(cfg));
-    const log = read(path.join(h.dir, "adapter.log")); assert(/mongodb: reloaded/.test(log) && !log.includes(SECRET) && !log.includes(token), log);
+    // C1: a session with a chosen environment and a slow call keeps both while another server is added
+    const s = await session(h, "graylog"); await s.call("use_connection", { name: "beta" });
+    const pid = (await s.call("read", { ms: 0 })).result.pid, pidFile = read(path.join(h.HOME, "stub.pid")), slow = s.call("read", { ms: 2500, x: "slow" });
+    await sleep(100); let done = false; slow.then(() => done = true);
+    await good(h.add("mongodb", ["--tool-timeout", "read=900", "--wait-tool", "write=timeout_s:3600", "--timeout", "100"])); assert(!done, "the slow call ended before the add");
+    const answered = (await slow).result; assert.deepEqual([answered.echo, answered.env, answered.pid], ["slow", "beta", pid]);
+    const after = (await s.call("read", { ms: 0 })).result; assert.deepEqual([after.env, after.pid], ["beta", pid]);
+    assert.equal(h.token(), token); assert.equal(h.config().port, PORT); assert.equal(read(path.join(h.HOME, "stub.pid")), pidFile);
+    assert.deepEqual(json(h.mcp).mcpServers.graylog, c.graylog); assert.equal(json(h.mcp).mcpServers.mongodb.timeout, 3690000);
+    ok("add: no restart; another server keeps its process, session, environment and running call");
+
+    assert.deepEqual(h.config().servers.mongodb, { shared: true, stdio: entry(), timeoutMs: 100000, tools: { read: { timeoutMs: 900000 }, write: { timeoutArg: "timeout_s", timeoutMs: 3600000 } } });
+    assert.deepEqual(h.config().servers.graylog, { shared: true, stdio: entry(), timeoutMs: 300000, switchTool: "use_connection", checkTool: "list_connections" });
+    await good(h.add("mongo-ro"));
+    const m = await session(h, "mongo-ro"); assert.equal((await m.call("read", { ms: 0 })).result.v, CMD);
+    ok("settings are data in config.json; a read-only MongoDB server with a cwd is shared and gets ${cmd:...} unchanged");
+
+    const state = () => [read(h.mcp), read(path.join(h.dir, "config.json")), read(path.join(h.dir, "installed.json"))];
+    for (const [name, args, want] of [["exits", [], /did not start/], ["noconfig", SWITCH, /noconfig: the check tool list_connections failed/], ["eventengine", ["--switch-tool", "use_server"], /has no tool use_server/],
+      ["eventengine", ["--check-tool", "crash"], /has no tool crash/], ["eventengine", ["--tool-timeout", "raed=5"], /has no tool raed/], ["edits", [], /changed while adding/], ["wrapped", [], /can write.*confirm drops/]]) {
+      const before = state(); await bad(h.add(name, args), want); const now = state();
+      assert.deepEqual(now.slice(1), before.slice(1), name); assert.equal(now[0], name === "edits" ? before[0] + "\n" : before[0], name);
+      if (name === "edits") fs.writeFileSync(h.mcp, before[0]);
+      assert(!(await good(h.run("ctl.mjs", ["status"]))).includes(name + ":"), name); assert.equal((await s.call("read", { ms: 0 })).result.pid, pid);
+    }
+    ok("a server that does not start, fails its check or lacks a named tool, or an edit of ~/.mcp.json meanwhile: nothing changes, others keep running");
+
+    const cfgFile = path.join(h.dir, "config.json"), edit = change => { const c = json(cfgFile); change(c.servers); fs.writeFileSync(cfgFile, JSON.stringify(c, null, 2) + "\n"); };
+    const failing = h.add("late", ["--check-tool", "nope"]); for (let i = 0; i < 100 && !h.config().servers.late; i++) await sleep(20);
+    edit(c => c.graylog.stdio.env.PASSWORD = "rotated"); await bad(failing, /has no tool nope/); assert.equal(h.config().servers.graylog.stdio.env.PASSWORD, "rotated"); edit(c => c.graylog.stdio.env.PASSWORD = SECRET);
+    edit(c => c.late = { shared: true, stdio: late }); const slowStart = h.run("ctl.mjs", ["reload", "late"]); await sleep(500); edit(c => delete c.late);
+    await bad(slowStart, /its entry changed while the new copy started/); assert(!(await good(h.run("ctl.mjs", ["status"]))).includes("late:"));
+    ok("a failed add keeps an edit of another entry; a copy that starts after its add gave up is not taken in");
+
+    const held = fs.openSync(path.join(h.dir, "lock"), fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NONBLOCK | 0x20); // O_EXLOCK, as another run holds it
+    const locked = state(); for (const p of [h.add("eventengine"), h.remove("graylog"), h.install(), h.run("uninstall.mjs")]) await bad(p, /another add, remove, install or uninstall is running/);
+    assert.deepEqual(state(), locked); await good(h.run("ctl.mjs", ["add", "eventengine"])); fs.closeSync(held);
+    const both = await Promise.all([h.add("eventengine", SWITCH), h.remove("mongo-ro")]);
+    for (const x of both) assert(x.code === 0 || /another add, remove/.test(x.out), x.out);
+    if (both[0].code) await good(h.add("eventengine", SWITCH)); if (both[1].code) await good(h.remove("mongo-ro"));
+    const names = ["eventengine", "graylog", "mongodb"]; assert.deepEqual(Object.keys(h.config().servers).sort(), names); assert.deepEqual(Object.keys(json(path.join(h.dir, "installed.json")).entries).sort(), names);
+    assert.deepEqual(names.map(n => json(h.mcp).mcpServers[n].type), ["http", "http", "http"]); assert.deepEqual(json(h.mcp).mcpServers["mongo-ro"], cwd);
+    const parallel = await Promise.all([1, 2, 3, 4].map(() => h.run("ctl.mjs", ["remove", "mongodb"]))); assert.equal(parallel.filter(x => /removed: mongodb/.test(x.out)).length, 1, JSON.stringify(parallel));
+    ok("add and remove at the same time: one waits its turn or says so, the files stay whole");
+
+    // remove: a password changed in config.json is kept, the processes stop, the others stay
+    await good(h.add("mongodb", SWITCH)); const g = await session(h, "mongodb"); await g.call("use_connection", { name: "beta" }); const child = (await g.call("child")).result.child, own = (await g.call("read", { ms: 0 })).result.pid;
+    const file = path.join(h.dir, "config.json"), cfg = json(file); cfg.servers.mongodb.stdio.env.PASSWORD = "rotated"; fs.writeFileSync(file, JSON.stringify(cfg));
+    r = await good(h.remove("mongodb")); assert(/open now lose this server until they restart/.test(r), r);
+    assert.deepEqual(json(h.mcp).mcpServers.mongodb, entry({ env: { PASSWORD: "rotated" } })); assert.match((await g.call("read")).error.message, /no longer shared. It comes back when the user restarts this session, on its default environment. Nothing was run/);
+    for (let i = 0; i < 60 && (alive(child) || alive(own)); i++) await sleep(50); assert(!alive(child) && !alive(own), "processes left after remove");
+    assert.equal((await s.call("read", { ms: 0 })).result.pid, pid); await bad(h.remove("mongodb"), /not shared/);
+    await good(h.add("mongodb")); assert.match((await g.call("read")).error.message, /beta.*without a switch tool.*--switch-tool/); await good(h.remove("mongodb"));
+    await good(h.add("mongodb", SWITCH)); assert.equal((await g.call("read")).result.env, "beta"); await good(h.remove("mongodb"));
+    ok("remove: the entry goes back with the changed password, its processes stop, the others are untouched; an open session never changes environment, also when the server is added again");
+
+    await good(h.run("ctl.mjs", ["reload", "graylog"])); await bad(h.run("ctl.mjs", ["reload", "nope"]), /no such server/);
+    const kept = read(file); fs.writeFileSync(file, `{"x": ${SECRET}`); await bad(h.run("ctl.mjs", ["reload", "graylog"]), /not valid JSON/); fs.writeFileSync(file, kept);
+    const log = read(path.join(h.dir, "adapter.log")); assert(/graylog: reloaded/.test(log) && /mongodb: removed/.test(log) && !log.includes(SECRET) && !log.includes(token), log);
     ok("status and reload; the log has no arguments or secrets");
 
-    assert(/already installed/.test(h.install(["--apply"]).out));
-    fs.writeFileSync(h.mcp, after.replace('"command": "x"', '"command": "edited"')); // the user edits another entry
-    const u = h.run("uninstall.mjs"); assert.equal(u.code, 0, u.out);
-    assert.equal(read(h.mcp), original().replace('"command": "x"', '"command": "edited"')); assert.equal(mode(h.mcp), 0o600);
+    fs.writeFileSync(h.mcp, read(h.mcp).replace('"command": "x"', '"command": "edited"')); // the user edits another entry
+    await good(h.run("uninstall.mjs"));
+    assert.equal(read(h.mcp), text.replace('"command": "x"', '"command": "edited"').replace(JSON.stringify(entry(), null, 2).replaceAll("\n", "\n    "), JSON.stringify(entry({ env: { PASSWORD: "rotated" } }), null, 2).replaceAll("\n", "\n    "))); assert.equal(mode(h.mcp), 0o600);
     assert(!fs.existsSync(h.plist) && await gone()); assert.deepEqual(leftovers(h), []); assert(fs.existsSync(path.join(h.dir, bak)));
-    assert.equal(h.run("ctl.mjs", ["status"]).code, 1);
-    ok("uninstall: only the shared entries go back, later edits stay, service gone"); }
+    await bad(h.run("ctl.mjs", ["status"]), /ENOENT/);
+    ok("uninstall: every added entry goes back, later edits stay, service gone"); }
 
-  { const h = home("changed"); assert.equal(h.install(["--apply"]).code, 0);
-    const c = JSON.parse(read(h.mcp)); c.mcpServers.graylog = { command: "mine" }; fs.writeFileSync(h.mcp, JSON.stringify(c, null, 2));
-    const file = path.join(h.dir, "config.json"), cfg = JSON.parse(read(file)); cfg.servers.mongodb.stdio.env.PASSWORD = "rotated"; fs.writeFileSync(file, JSON.stringify(cfg));
-    const u = h.run("uninstall.mjs", [], { STUB_FAIL: "late" }); assert.equal(u.code, 0, u.out); assert(/left alone: graylog/.test(u.out), u.out);
-    const now = JSON.parse(read(h.mcp)).mcpServers; assert.equal(now.graylog.command, "mine"); assert.deepEqual(now.mongodb, entry({ env: { PASSWORD: "rotated" } })); assert.deepEqual(now.eventengine, entry()); assert(await gone()); assert.deepEqual(leftovers(h), []);
+  { const h = home("killed"); await good(h.install()); await good(h.add("graylog", SWITCH)); const s = await session(h, "graylog"), pid = (await s.call("read", { ms: 0 })).result.pid;
+    let early = 0, late = 0;
+    for (let ms = 30; ms <= 600; ms += 30) {
+      const a = h.start("ctl.mjs", ["add", "eventengine", "--checked", ...SWITCH]); await sleep(ms); a.p.kill("SIGKILL"); await a.done;
+      const e = json(h.mcp).mcpServers.eventengine;
+      if (e.type === "http") { late++; } else { early++; assert.deepEqual(e, entry()); assert(read(h.mcp).includes(JSON.stringify(entry()))); }
+      assert.equal((await s.call("read", { ms: 0 })).result.pid, pid, "after a kill at " + ms);
+      const r = await h.remove("eventengine"); assert(r.code === 0 || /not shared/.test(r.out), r.out); assert.deepEqual(json(h.mcp).mcpServers.eventengine, entry());
+    }
+    assert(early, "no kill before the write"); await good(h.add("eventengine", SWITCH)); await good(h.run("uninstall.mjs")); assert.equal(read(h.mcp), original()); assert(await gone());
+    ok(`add killed at 20 moments (${early} before the write of ~/.mcp.json, ${late} after): old or new entry, the others keep running, remove cleans up`); }
+
+  { const h = home("changed"); await good(h.install()); for (const n of ["mongodb", "graylog", "eventengine"]) await good(h.add(n));
+    const c = json(h.mcp); c.mcpServers.graylog = { command: "mine" }; fs.writeFileSync(h.mcp, JSON.stringify(c, null, 2));
+    const file = path.join(h.dir, "config.json"), cfg = json(file); cfg.servers.mongodb.stdio.env.PASSWORD = "rotated"; fs.writeFileSync(file, JSON.stringify(cfg));
+    const r = await good(h.run("uninstall.mjs", [], { STUB_FAIL: "late" })); assert(/left alone: graylog/.test(r), r);
+    const now = json(h.mcp).mcpServers; assert.equal(now.graylog.command, "mine"); assert.deepEqual(now.mongodb, entry({ env: { PASSWORD: "rotated" } })); assert.deepEqual(now.eventengine, entry()); assert(await gone()); assert.deepEqual(leftovers(h), []);
     ok("uninstall leaves an entry the user replaced, keeps a password changed in config.json, and waits for a slow stop"); }
 
   { const d = path.join(TMP, "adapter"); fs.mkdirSync(d);
