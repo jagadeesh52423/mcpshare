@@ -1,0 +1,6 @@
+node_modules/
+.claude/superpowers/
+docs/superpowers/
+*.local.md
+coder-report.md
+review.md
